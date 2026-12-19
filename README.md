@@ -80,3 +80,7 @@ paint.py               the whole application
 data/                  icon and app menu entry
 install.sh             per-user install and uninstall
 ```
+
+## License
+
+[MIT](LICENSE)
