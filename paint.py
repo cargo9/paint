@@ -33,6 +33,7 @@ HOME = os.path.expanduser("~")
 TAILDROP = os.path.join(HOME, ".local/bin/taildrop-send")
 ACCENT = (0.04, 0.52, 1.0)
 HISTORY_MAX = 40
+HISTORY_BYTES = 800 * 1024 * 1024   # a 4K canvas takes 32 MB per changed copy
 HOLD_MS = 550               # keep the brush still this long to get a clean shape
 SNAP_PX = 7                 # guide distance, in screen pixels
 GUIDE = (1.0, 0.22, 0.62)
@@ -282,6 +283,61 @@ def base_keyname(ev):
     return Gdk.keyval_name(ev.keyval) or ""
 
 
+class Mips:
+    """Half-size copies of a surface, so drawing a huge image zoomed out stays cheap.
+
+    Only for the screen: saving always uses the original pixels.
+    """
+    _pictures = {}                               # id(surface) -> Mips, oldest first
+    PICTURES_MAX = 24
+
+    def __init__(self, surface):
+        self.levels = [surface]
+        while max(self.levels[-1].get_width(), self.levels[-1].get_height()) > 512:
+            prev = self.levels[-1]
+            self.levels.append(new_surface((prev.get_width() + 1) // 2, (prev.get_height() + 1) // 2))
+        self.update(0, 0, surface.get_width(), surface.get_height())
+
+    @classmethod
+    def for_picture(cls, surface):
+        m = cls._pictures.pop(id(surface), None) or cls(surface)
+        cls._pictures[id(surface)] = m           # holds the surface, so the id stays valid
+        if len(cls._pictures) > cls.PICTURES_MAX:
+            del cls._pictures[next(iter(cls._pictures))]
+        return m
+
+    def update(self, x, y, w, h):
+        """Refresh the copies after a change inside the given rectangle."""
+        x1, y1, x2, y2 = x, y, x + w, y + h
+        for src, dst in zip(self.levels, self.levels[1:]):
+            x1, y1 = math.floor(x1 / 2) - 1, math.floor(y1 / 2) - 1
+            x2, y2 = math.ceil(x2 / 2) + 1, math.ceil(y2 / 2) + 1
+            cr = cairo.Context(dst)
+            cr.rectangle(x1, y1, x2 - x1, y2 - y1)
+            cr.clip()
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.scale(0.5, 0.5)
+            cr.set_source_surface(src, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_BILINEAR)   # exactly a 2x2 average
+            cr.get_source().set_extend(cairo.EXTEND_PAD)
+            cr.paint()
+
+    def paint(self, cr, scale):
+        """Paint at (0, 0) in image units. scale: screen pixels per image pixel."""
+        i = 0
+        while i + 1 < len(self.levels) and scale * 2 ** (i + 1) <= 1.001:
+            i += 1
+        s = self.levels[i]
+        cr.save()
+        cr.rectangle(0, 0, self.levels[0].get_width(), self.levels[0].get_height())
+        cr.clip()
+        cr.scale(2 ** i, 2 ** i)
+        cr.set_source_surface(s, 0, 0)
+        cr.get_source().set_filter(cairo.FILTER_NEAREST if scale >= 2 else cairo.FILTER_BILINEAR)
+        cr.paint()
+        cr.restore()
+
+
 # --------------------------------------------------------------- объекты
 class Obj:
     opacity = 1.0
@@ -467,6 +523,8 @@ class Text(Obj):
 
 
 class Picture(Obj):
+    on_screen = False                            # True only while the canvas draws itself
+
     def __init__(self, surface, x, y, w=None, h=None):
         self.surface = surface
         self.x, self.y = x, y
@@ -491,7 +549,15 @@ class Picture(Obj):
         if getattr(self, "flip", False):
             cr.translate(self.w, 0)
             cr.scale(-1, 1)
-        cr.scale(self.w / self.surface.get_width(), self.h / self.surface.get_height())
+        kx, ky = self.w / self.surface.get_width(), self.h / self.surface.get_height()
+        cr.scale(kx, ky)
+        if Picture.on_screen:
+            ux, uy = cr.user_to_device_distance(1, 0), cr.user_to_device_distance(0, 1)
+            scale = max(math.hypot(*ux), math.hypot(*uy))
+            if scale < 1:
+                Mips.for_picture(self.surface).paint(cr, scale)
+                cr.restore()
+                return
         cr.set_source_surface(self.surface, 0, 0)
         cr.get_source().set_filter(cairo.FILTER_GOOD)
         cr.paint()
@@ -541,10 +607,14 @@ class Doc:
     def push(self):
         del self.history[self.hpos + 1:]
         self.history.append((self.raster, [o.clone() for o in self.objects], self.bg))
-        if len(self.history) > HISTORY_MAX:
+        while len(self.history) > HISTORY_MAX or (len(self.history) > 3 and self._history_bytes() > HISTORY_BYTES):
             self.history.pop(0)
             self.saved_pos -= 1
         self.hpos = len(self.history) - 1
+
+    def _history_bytes(self):
+        unique = {id(h[0]): h[0] for h in self.history}.values()
+        return sum(r.get_stride() * r.get_height() for r in unique)
 
     def restore(self, pos):
         self.hpos = pos
@@ -626,6 +696,7 @@ class Canvas(Gtk.DrawingArea):
         self.ocr_range = None             # first and last selected word
         self.guides = ([], [])            # x and y positions of the active guides
         self._hold = 0
+        self._mips = None                 # small copies of the canvas pixels
         self._ruler_cache = (None, None)
         self.set_can_focus(True)
         self.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK
@@ -718,11 +789,15 @@ class Canvas(Gtk.DrawingArea):
         cr.clip()
         cr.translate(self.ox, self.oy)
         cr.scale(self.scale, self.scale)
-        cr.set_source_surface(doc.raster, 0, 0)
-        cr.get_source().set_filter(cairo.FILTER_NEAREST if self.scale >= 2 else cairo.FILTER_GOOD)
-        cr.paint()
-        for o in doc.objects:
-            o.draw(cr)
+        if self._mips is None or self._mips.levels[0] is not doc.raster:
+            self._mips = Mips(doc.raster)
+        self._mips.paint(cr, self.scale * self.get_scale_factor())
+        Picture.on_screen = True
+        try:
+            for o in doc.objects:
+                o.draw(cr)
+        finally:
+            Picture.on_screen = False
         if self.op and self.op.get("preview"):
             self.op["preview"].draw(cr)
         cr.restore()
@@ -1242,13 +1317,31 @@ class Canvas(Gtk.DrawingArea):
         op = self.op
         win, doc = self.win, self.doc
         pts = op["pts"]
+        # Only the end of the stroke changes with a new point, so repaint just that part.
+        # A straight line (Shift) is replaced as a whole.
+        w = win.brush_width(op["tool"])
+        tail = pts if len(pts) <= 4 else pts[-4:]
+        xs, ys = [q[0] for q in tail], [q[1] for q in tail]
+        box = (min(xs), min(ys), max(xs), max(ys))
+        old = op.get("box", box)
+        pad = w / 2 + 2
+        x1, y1 = math.floor(min(box[0], old[0]) - pad), math.floor(min(box[1], old[1]) - pad)
+        x2, y2 = math.ceil(max(box[2], old[2]) + pad), math.ceil(max(box[3], old[3]) + pad)
+        op["box"] = box
+        if len(pts) == 2 and op.get("count", 0) > 2:     # Shift pressed in the middle of a stroke
+            x1, y1, x2, y2 = 0, 0, doc.w, doc.h
+        op["count"] = len(pts)
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(doc.w, x2), min(doc.h, y2)
+        if x2 <= x1 or y2 <= y1:
+            return
         cr = cairo.Context(doc.raster)
+        cr.rectangle(x1, y1, x2 - x1, y2 - y1)
+        cr.clip()
         cr.set_operator(cairo.OPERATOR_SOURCE)
         cr.set_source_surface(op["base"], 0, 0)
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
         tool = op["tool"]
-        w = win.brush_width(tool)
         cr.set_line_width(w)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
@@ -1277,7 +1370,8 @@ class Canvas(Gtk.DrawingArea):
                             mx + 2 / 3 * (cx - mx), my + 2 / 3 * (cy - my), mx, my)
             cr.line_to(*pts[-1])
         cr.stroke()
-        doc.raster.mark_dirty()
+        if self._mips is not None and self._mips.levels[0] is doc.raster:
+            self._mips.update(x1, y1, x2 - x1, y2 - y1)
 
     def _update_cursor(self, sx, sy, px, py):
         tool = self.win.tool

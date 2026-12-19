@@ -82,7 +82,9 @@ paint --clipboard      # open the image from the clipboard
 
 ## How it works
 
-The document is one cairo surface for pixels plus a list of objects (`Shape`, `Text`, `Picture`) drawn over it. Undo keeps up to 40 snapshots. The pixel surface is copied only when it changes, so moving objects does not use extra memory.
+The document is one cairo surface for pixels plus a list of objects (`Shape`, `Text`, `Picture`) drawn over it. Undo keeps up to 40 snapshots (fewer on very large canvases, to limit memory). The pixel surface is copied only when it changes, so moving objects does not use extra memory.
+
+Large images stay smooth because the screen is drawn from half-size copies, and a brush stroke only repaints the area around the pen. Saving always uses the original pixels.
 
 A `.paint` file is a zip with the canvas, the objects as JSON, and a preview.
 
