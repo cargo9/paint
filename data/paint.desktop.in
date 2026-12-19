@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Paint
+GenericName=Image Editor
+Comment=Draw, annotate screenshots, crop and resize images
+Exec=@BIN@ %F
+Icon=paint
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;image/tiff;image/avif;image/heic;
+StartupWMClass=Paint
+Actions=screenshot;clipboard;
+
+[Desktop Action screenshot]
+Name=New from Screenshot
+Exec=@BIN@ --screenshot
+
+[Desktop Action clipboard]
+Name=New from Clipboard
+Exec=@BIN@ --clipboard
