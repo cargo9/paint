@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=@BIN@
+Exec=@BIN@ --thumbnail %i %o %s
+MimeType=application/x-paint-project;

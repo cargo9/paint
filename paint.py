@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 
@@ -21,6 +22,10 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, PangoCairo  # n
 import cairo  # noqa: E402
 import numpy as np  # noqa: E402
 
+import ocr  # noqa: E402
+import project  # noqa: E402
+import shapes  # noqa: E402
+
 GLib.set_prgname("paint")
 GLib.set_application_name("Paint")
 
@@ -28,9 +33,12 @@ HOME = os.path.expanduser("~")
 TAILDROP = os.path.join(HOME, ".local/bin/taildrop-send")
 ACCENT = (0.04, 0.52, 1.0)
 HISTORY_MAX = 40
+HOLD_MS = 550               # keep the brush still this long to get a clean shape
+SNAP_PX = 7                 # guide distance, in screen pixels
+GUIDE = (1.0, 0.22, 0.62)
 SAVE_FORMATS = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP", "bmp": "BMP",
                 "tif": "TIFF", "tiff": "TIFF", "avif": "AVIF", "gif": "GIF", "ico": "ICO"}
-OPEN_EXTS = set()
+OPEN_EXTS = {project.EXT}
 for _f in GdkPixbuf.Pixbuf.get_formats():
     OPEN_EXTS.update(e.lower() for e in _f.get_extensions())
 
@@ -64,6 +72,10 @@ ICONS = {
     "import": '<rect x="3.5" y="6" width="13" height="12" rx="2"/><circle cx="8" cy="10.2" r="1.3"/>'
               '<path d="M4 16.5l3.8-3.4 3 2.6 2-1.6 3.2 2.6"/><path d="M19.5 4v8M15.5 8h8"/>',
     "crop": '<path d="M7 3v14h14"/><path d="M3 7h14v14"/>',
+    "scan": '<path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16'
+            'M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><path d="M8.5 9h7M12 9v7"/>',
+    "ruler": '<rect x="2.5" y="8" width="19" height="8" rx="1.5"/><path d="M6.5 8v3M10 8v4.5M13.5 8v3M17 8v4.5"/>',
+    "magnet": '<path d="M5 4h4v8a3 3 0 0 0 6 0V4h4v8a7 7 0 0 1-14 0z"/><path d="M5 8h4M15 8h4"/>',
     "fillshape": '<rect x="4" y="6" width="16" height="12" rx="2" fill="#f2f2f7"/>',
 }
 
@@ -159,6 +171,10 @@ def surface_from_pixbuf(pb):
 
 
 def load_surface(path):
+    if project.is_project(path):                 # as a plain picture, for import
+        doc = Doc(1, 1)
+        doc.raster, doc.objects, doc.bg = project.read(path, OBJ_CLASSES)
+        return doc.flatten()
     try:
         pb = GdkPixbuf.Pixbuf.new_from_file(path)
         pb = pb.apply_embedded_orientation() or pb
@@ -185,6 +201,27 @@ def to_pil(s):
     s.flush()
     return Image.frombuffer("RGBA", (s.get_width(), s.get_height()), bytes(s.get_data()),
                             "raw", "BGRa", s.get_stride(), 1)
+
+
+def draw_pill(cr, text, cx, cy, bounds, color=(0.11, 0.11, 0.12, 0.92)):
+    """Small rounded label centred at (cx, cy) and kept inside the widget."""
+    lay = PangoCairo.create_layout(cr)
+    lay.set_font_description(Pango.FontDescription.from_string("Inter Semi-Bold 9"))
+    lay.set_text(text, -1)
+    _i, log = lay.get_pixel_extents()
+    w, h = log.width + 14, log.height + 6
+    x = max(4, min(bounds[0] - w - 4, cx - w / 2))
+    y = max(4, min(bounds[1] - h - 4, cy - h / 2))
+    r = h / 2
+    cr.new_sub_path()
+    cr.arc(x + r, y + r, r, math.pi / 2, 1.5 * math.pi)
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, math.pi / 2)
+    cr.close_path()
+    cr.set_source_rgba(*color)
+    cr.fill()
+    cr.set_source_rgb(1, 1, 1)
+    cr.move_to(x + 7, y + 3)
+    PangoCairo.show_layout(cr, lay)
 
 
 def measure_ctx():
@@ -461,6 +498,9 @@ class Picture(Obj):
         cr.restore()
 
 
+OBJ_CLASSES = {c.__name__: c for c in (Shape, Text, Picture)}
+
+
 # --------------------------------------------------------------- документ
 class Doc:
     def __init__(self, w, h, bg=(1, 1, 1)):
@@ -582,6 +622,11 @@ class Canvas(Gtk.DrawingArea):
         self.op = None                    # текущее действие мышью
         self.marquee = None               # (x, y, w, h) выделение пикселей
         self.space = False
+        self.measure = None               # ruler: ((x, y), (x, y))
+        self.ocr_range = None             # first and last selected word
+        self.guides = ([], [])            # x and y positions of the active guides
+        self._hold = 0
+        self._ruler_cache = (None, None)
         self.set_can_focus(True)
         self.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK
                         | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
@@ -684,6 +729,12 @@ class Canvas(Gtk.DrawingArea):
         self._draw_overlay(cr)
 
     def _draw_overlay(self, cr):
+        if self.win.mode == "ruler":
+            self._draw_ruler(cr)
+            return
+        if self.win.mode == "ocr":
+            self._draw_ocr(cr)
+            return
         sel = self.win.selected
         cr.set_line_width(1)
         if sel is not None and sel in self.doc.objects:
@@ -714,6 +765,17 @@ class Canvas(Gtk.DrawingArea):
             cr.set_dash([5, 4])
             cr.stroke()
             cr.set_dash([])
+        if self.guides[0] or self.guides[1]:
+            x0, y0 = self.to_scr(0, 0)
+            x1, y1 = self.to_scr(self.doc.w, self.doc.h)
+            cr.set_source_rgb(*GUIDE)
+            for x in self.guides[0]:
+                sx = int(self.to_scr(x, 0)[0]) + 0.5
+                cr.move_to(sx, y0); cr.line_to(sx, y1)
+            for y in self.guides[1]:
+                sy = int(self.to_scr(0, y)[1]) + 0.5
+                cr.move_to(x0, sy); cr.line_to(x1, sy)
+            cr.stroke()
         # круг-курсор кисти
         tool = self.win.tool
         if self.mouse and tool in ("brush", "marker", "eraser") and not self.space:
@@ -726,6 +788,193 @@ class Canvas(Gtk.DrawingArea):
             cr.set_source_rgba(1, 1, 1, 0.9)
             cr.set_line_width(1)
             cr.stroke()
+
+    # --- smart guides ---
+    def _snap_lines(self, skip=None):
+        xs, ys = [0, self.doc.w / 2, self.doc.w], [0, self.doc.h / 2, self.doc.h]
+        for o in self.doc.objects:
+            if o is not skip:
+                x, y, w, h = o.bbox()
+                xs += [x, x + w / 2, x + w]
+                ys += [y, y + h / 2, y + h]
+        return xs, ys
+
+    def _snap_shift(self, values, lines):
+        """Smallest shift that puts one of the values on a line, or 0."""
+        best = min((ln - v for v in values for ln in lines), key=abs)
+        return best if abs(best) <= SNAP_PX / self.scale else 0
+
+    def snap_box(self, x, y, w, h, skip):
+        xs, ys = self._snap_lines(skip)
+        return (x + self._snap_shift((x, x + w / 2, x + w), xs),
+                y + self._snap_shift((y, y + h / 2, y + h), ys))
+
+    def snap_point(self, px, py, skip=None):
+        xs, ys = self._snap_lines(skip)
+        return px + self._snap_shift((px,), xs), py + self._snap_shift((py,), ys)
+
+    def show_guides(self, o):
+        """Guides only where the object really lines up with something."""
+        x, y, w, h = o.bbox()
+        xs, ys = self._snap_lines(o)
+        self.guides = (sorted({ln for ln in xs for v in (x, x + w / 2, x + w) if abs(ln - v) < 0.3}),
+                       sorted({ln for ln in ys for v in (y, y + h / 2, y + h) if abs(ln - v) < 0.3}))
+
+    # --- ruler ---
+    def _gaps(self, px, py):
+        """From a pixel, walk in four directions until the color changes."""
+        key = (self.doc, self.doc.hpos)
+        if self._ruler_cache[0] != key:
+            flat = self.doc.flatten()
+            self._ruler_cache = (key, flat, surface_array(flat))
+        arr = self._ruler_cache[2]
+        x, y = int(px), int(py)
+
+        def span(line, i):
+            diff = np.abs(line.astype(np.int16) - line[i].astype(np.int16)).max(axis=1) > 20
+            edges = np.flatnonzero(diff)
+            k = int(np.searchsorted(edges, i))
+            return (int(edges[k - 1]) + 1 if k else 0), (int(edges[k]) if k < len(edges) else len(line))
+        return *span(arr[y], x), *span(arr[:, x], y)
+
+    def _draw_ruler(self, cr):
+        bounds = self.size()
+        cr.set_source_rgb(*GUIDE)
+        cr.set_line_width(1)
+        m = self.measure
+        if m:
+            (ax, ay), (bx, by) = m
+            (sx, sy), (ex, ey) = self.to_scr(ax, ay), self.to_scr(bx, by)
+            w, h = abs(bx - ax), abs(by - ay)
+            if w and h:
+                cr.rectangle(int(min(sx, ex)) + 0.5, int(min(sy, ey)) + 0.5, int(abs(ex - sx)), int(abs(ey - sy)))
+                cr.set_source_rgba(*GUIDE, 0.12)
+                cr.fill_preserve()
+                cr.set_source_rgb(*GUIDE)
+                cr.stroke()
+            cr.set_line_width(1.5)
+            cr.move_to(sx, sy); cr.line_to(ex, ey)
+            cr.stroke()
+            text = f"{w} × {h}   ⤢ {math.hypot(w, h):.0f}" if w and h else f"{w or h} px"
+            draw_pill(cr, text, (sx + ex) / 2, max(sy, ey) + 18, bounds)
+            return
+        if not self.mouse:
+            return
+        px, py = self.to_img(*self.mouse)
+        if not (0 <= px < self.doc.w and 0 <= py < self.doc.h):
+            return
+        x1, x2, y1, y2 = self._gaps(px, py)
+        mx, my = int(self.mouse[0]) + 0.5, int(self.mouse[1]) + 0.5
+        (sx, sy), (ex, ey) = self.to_scr(x1, y1), self.to_scr(x2, y2)
+        cr.move_to(sx, my); cr.line_to(ex, my)
+        cr.move_to(mx, sy); cr.line_to(mx, ey)
+        for x in (sx, ex):
+            cr.move_to(x, my - 5); cr.line_to(x, my + 5)
+        for y in (sy, ey):
+            cr.move_to(mx - 5, y); cr.line_to(mx + 5, y)
+        cr.stroke()
+        draw_pill(cr, f"{x2 - x1} × {y2 - y1}", mx + 50, my + 20, bounds)
+
+    def _measure_to(self, px, py, shift):
+        (ax, ay), _b = self.measure
+        bx = max(0, min(self.doc.w, round(px)))
+        by = max(0, min(self.doc.h, round(py)))
+        if shift:
+            if abs(bx - ax) >= abs(by - ay):
+                by = ay
+            else:
+                bx = ax
+        self.measure = ((ax, ay), (bx, by))
+
+    # --- text recognition ---
+    def _draw_ocr(self, cr):
+        bounds = self.size()
+        x0, y0 = self.to_scr(0, 0)
+        words = self.win.words
+        cr.rectangle(x0, y0, self.doc.w * self.scale, self.doc.h * self.scale)
+        if words:                                # dim everything except the words
+            for w in words:
+                sx, sy = self.to_scr(w.x - 2, w.y - 2)
+                cr.rectangle(sx, sy, (w.w + 4) * self.scale, (w.h + 4) * self.scale)
+                cr.new_sub_path()
+        cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+        cr.set_source_rgba(0, 0, 0, 0.35)
+        cr.fill()
+        cr.set_fill_rule(cairo.FILL_RULE_WINDING)
+        if words is None:
+            draw_pill(cr, "Reading text…", bounds[0] / 2, 24, bounds)
+            return
+        lines = {}
+        for w in self.ocr_selection():
+            lines.setdefault(w.line, []).append(w)
+        cr.set_source_rgba(*ACCENT, 0.42)
+        for ws in lines.values():
+            x, y = min(w.x for w in ws), min(w.y for w in ws)
+            x2, y2 = max(w.x + w.w for w in ws), max(w.y + w.h for w in ws)
+            sx, sy = self.to_scr(x - 2, y - 2)
+            cr.rectangle(sx, sy, (x2 - x + 4) * self.scale, (y2 - y + 4) * self.scale)
+        cr.fill()
+        draw_pill(cr, "Drag over text to copy   ·   Ctrl+A: copy all   ·   Esc: done", bounds[0] / 2, 24, bounds)
+
+    def ocr_selection(self):
+        if self.ocr_range is None or not self.win.words:
+            return []
+        a, b = sorted(self.ocr_range)
+        return self.win.words[a:b + 1]
+
+    def word_at(self, px, py, near=None):
+        """Index of the closest word. near: only within this many screen pixels."""
+        best, dist = None, None
+        for i, w in enumerate(self.win.words or []):
+            dx = max(w.x - px, 0, px - w.x - w.w)
+            dy = max(w.y - py, 0, py - w.y - w.h)
+            d = dx + dy * 4                      # prefer words on the same line
+            if dist is None or d < dist:
+                best, dist = i, d
+        if near is not None and dist is not None and dist * self.scale > near:
+            return None
+        return best
+
+    # --- smart shapes ---
+    def _arm_hold(self, x, y):
+        """Restart the timer only after real movement, so a shaky hand still counts as still."""
+        at = self.op.get("hold_at")
+        if at and math.dist(at, (x, y)) < 4:
+            return
+        self.op["hold_at"] = (x, y)
+        self._disarm_hold()
+        self._hold = GLib.timeout_add(HOLD_MS, self._on_hold)
+
+    def _disarm_hold(self):
+        if self._hold:
+            GLib.source_remove(self._hold)
+            self._hold = 0
+
+    def _on_hold(self):
+        self._hold = 0
+        op = self.op
+        if not op or op["type"] != "stroke":
+            return False
+        found = shapes.recognize(op["pts"], min_size=14 / self.scale)
+        if found:
+            kind, x1, y1, x2, y2 = found
+            win = self.win
+            self.doc.raster = op["base"]         # drop the rough stroke
+            s = Shape(kind, x1, y1, x2, y2, (*win.color[:3], 1.0), win.width, False)
+            self.op = {"type": "smart", "preview": s, "start": op["pts"][-1], "box": (x1, y1, x2, y2)}
+            self.queue_draw()
+        return False
+
+    def _drag_smart(self, px, py):
+        """Still holding after the shape appeared: adjust it."""
+        s, (hx, hy), (x1, y1, x2, y2) = self.op["preview"], self.op["start"], self.op["box"]
+        if s.is_line:
+            s.x2, s.y2 = shapes.straighten(x1, y1, x2 + px - hx, y2 + py - hy, limit=3)
+            return
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        k = max(0.1, math.dist((px, py), (cx, cy)) / max(1, math.dist((hx, hy), (cx, cy))))
+        w, h = (x2 - x1) / 2 * k, (y2 - y1) / 2 * k
+        s.x1, s.y1, s.x2, s.y2 = cx - w, cy - h, cx + w, cy + h
 
     # --- поиск объектов ---
     def object_at(self, px, py):
@@ -780,6 +1029,10 @@ class Canvas(Gtk.DrawingArea):
             return True
         px, py = self.to_img(ev.x, ev.y)
         shift = bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
+        if win.mode:
+            if ev.button == 1:
+                self._press_mode(ev, px, py)
+            return True
         if ev.button == 3:
             o = self.object_at(px, py)
             if o:
@@ -830,8 +1083,12 @@ class Canvas(Gtk.DrawingArea):
             doc.cow()
             self.op = {"type": "stroke", "tool": tool, "base": base, "pts": [(px, py)]}
             self._render_stroke()
+            if tool == "brush":
+                self._arm_hold(ev.x, ev.y)
         elif tool in ("line", "arrow", "rect", "ellipse"):
             win.select(None)
+            if win.snap and not ev.state & Gdk.ModifierType.CONTROL_MASK:
+                px, py = self.snap_point(px, py)
             s = Shape(tool, px, py, px, py, win.color, win.width, win.fill and tool in ("rect", "ellipse"))
             self.op = {"type": "shape", "preview": s, "start": (px, py)}
         elif tool == "text":
@@ -851,11 +1108,29 @@ class Canvas(Gtk.DrawingArea):
         self.queue_draw()
         return True
 
+    def _press_mode(self, ev, px, py):
+        dbl = ev.type == Gdk.EventType._2BUTTON_PRESS
+        if self.win.mode == "ruler":
+            p = (max(0, min(self.doc.w, round(px))), max(0, min(self.doc.h, round(py))))
+            self.measure = (p, p)
+            self.op = {"type": "measure"}
+        elif self.win.words:
+            i = self.word_at(px, py, near=24)
+            self.ocr_range = None if i is None else (i, i)
+            if i is not None and dbl:            # double click takes the whole line
+                same = [j for j, w in enumerate(self.win.words) if w.line == self.win.words[i].line]
+                self.ocr_range = (same[0], same[-1])
+            if i is not None:
+                self.op = {"type": "words", "first": i, "line": dbl}
+        self.queue_draw()
+
     def on_motion(self, _w, ev):
         self.mouse = (ev.x, ev.y)
         op = self.op
         px, py = self.to_img(ev.x, ev.y)
         shift = bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
+        snap = self.win.snap and not ev.state & Gdk.ModifierType.CONTROL_MASK
+        self.guides = ([], [])
         self.win.update_status(px, py)
         if not op:
             self._update_cursor(ev.x, ev.y, px, py)
@@ -868,12 +1143,24 @@ class Canvas(Gtk.DrawingArea):
             self.fit_mode = False
             self.clamp()
         elif t == "move":
-            lx, ly = op["last"]
-            self.win.selected.move(px - lx, py - ly)
-            op["last"] = (px, py)
+            sel = self.win.selected
+            x, y, w, h = sel.bbox()
+            if "grab" not in op:                 # where inside the object it was grabbed
+                op["grab"] = (op["last"][0] - x, op["last"][1] - y)
+            nx, ny = px - op["grab"][0], py - op["grab"][1]
+            if snap:
+                nx, ny = self.snap_box(nx, ny, w, h, sel)
+            sel.move(nx - x, ny - y)
+            if snap:
+                self.show_guides(sel)
             op["changed"] = True
         elif t == "handle":
-            self.win.selected.set_handle(op["i"], px, py, shift, op["start"])
+            sel = self.win.selected
+            if snap:
+                px, py = self.snap_point(px, py, sel)
+            sel.set_handle(op["i"], px, py, shift, op["start"])
+            if snap:
+                self.show_guides(sel)
             op["changed"] = True
         elif t == "marquee" or t == "pixelate":
             x0, y0 = op["start"]
@@ -885,10 +1172,21 @@ class Canvas(Gtk.DrawingArea):
                 op["pts"] = [op["pts"][0], (px, py)]
             else:
                 op["pts"].append((px, py))
+                if op["tool"] == "brush":
+                    self._arm_hold(ev.x, ev.y)
             self._render_stroke()
+        elif t == "smart":
+            self._drag_smart(px, py)
+        elif t == "measure":
+            self._measure_to(px, py, shift)
+        elif t == "words":
+            if not op["line"]:
+                self.ocr_range = (op["first"], self.word_at(px, py))
         elif t == "shape":
             s = op["preview"]
             x0, y0 = op["start"]
+            if snap:
+                px, py = self.snap_point(px, py)
             if shift:
                 if s.is_line:   # шаг 45°
                     a = round(math.atan2(py - y0, px - x0) / (math.pi / 4)) * (math.pi / 4)
@@ -898,11 +1196,15 @@ class Canvas(Gtk.DrawingArea):
                     d = max(abs(px - x0), abs(py - y0))
                     px, py = x0 + math.copysign(d, px - x0), y0 + math.copysign(d, py - y0)
             s.x2, s.y2 = px, py
+            if snap:
+                self.show_guides(s)
         self.queue_draw()
         return True
 
     def on_release(self, _w, ev):
         op, self.op = self.op, None
+        self._disarm_hold()
+        self.guides = ([], [])
         if not op:
             return True
         win, doc = self.win, self.doc
@@ -915,6 +1217,14 @@ class Canvas(Gtk.DrawingArea):
             win.update_actions()
         elif t == "stroke":
             win.commit()
+        elif t == "smart":
+            doc.objects.append(op["preview"])    # not selected: the brush keeps drawing
+            win.commit()
+        elif t == "measure":
+            if self.measure and self.measure[0] == self.measure[1]:
+                self.measure = None              # a plain click clears the measurement
+        elif t == "words":
+            win.copy_words(self.ocr_selection())
         elif t == "shape":
             s = op["preview"]
             if math.hypot(s.x2 - s.x1, s.y2 - s.y1) * self.scale > 3:
@@ -974,6 +1284,10 @@ class Canvas(Gtk.DrawingArea):
         name = "crosshair"
         if self.space:
             name = "grab"
+        elif self.win.mode == "ocr":
+            name = "text" if self.win.words and self.word_at(px, py, near=24) is not None else "default"
+        elif self.win.mode == "ruler":
+            name = "crosshair"
         elif tool in ("brush", "marker", "eraser"):
             name = "none"
         elif self.handle_at(sx, sy) is not None:
@@ -996,7 +1310,7 @@ class Canvas(Gtk.DrawingArea):
 
 
 # --------------------------------------------------------------- окно
-TOOLS = [("select", "Select & Move (V)", "v"), ("brush", "Brush (B)", "b"),
+TOOLS = [("select", "Select & Move (V)", "v"), ("brush", "Brush (B)\nDraw a shape and hold still: it becomes a clean one", "b"),
          ("marker", "Highlighter (H)", "h"), ("eraser", "Eraser (E)", "e"),
          ("fill", "Fill (G)", "g"), ("line", "Line (L)", "l"), ("arrow", "Arrow (A)", "a"),
          ("rect", "Rectangle (R)", "r"), ("ellipse", "Ellipse (O)", "o"), ("text", "Text (T)", "t"),
@@ -1028,6 +1342,10 @@ class PaintWindow(Gtk.Window):
         self.text_bold = True
         self.text_italic = False
         self._inspector = None
+        self.snap = False                  # smart guides
+        self.mode = None                   # None, "ruler" or "ocr"
+        self.words = None                  # recognised words, None while tesseract is running
+        self._ocr_job = 0
         self.selected = None
         self.doc = Doc(1600, 1000)
 
@@ -1121,7 +1439,13 @@ class PaintWindow(Gtk.Window):
         bar.pack_start(self._btn("document-open-symbolic", "Open (Ctrl+O)", self.open_dialog), False, False, 0)
         bar.pack_start(self._btn("import", "Import Image onto Canvas (Ctrl+I)", self.import_dialog, svg=True), False, False, 0)
         bar.pack_start(self._btn("document-save-symbolic", "Save (Ctrl+S)", self.save), False, False, 0)
-        bar.pack_start(self._btn("document-save-as-symbolic", "Save As / Export (Ctrl+Shift+S)", self.save_as), False, False, 0)
+        save_pop = Gtk.Popover()
+        box = self._popbox(save_pop)
+        box.pack_start(self._item("Export Image…", self.save_as, "Ctrl+Shift+S"), False, False, 0)
+        box.pack_start(self._item("Save as Project…", self.save_project_as, "Ctrl+Alt+S"), False, False, 0)
+        box.show_all()
+        bar.pack_start(self._menubutton(Gtk.Image.new_from_icon_name("document-save-as-symbolic", Gtk.IconSize.MENU),
+                                        "Export / Save as project", save_pop), False, False, 0)
         bar.pack_start(self._sep(), False, False, 0)
         self.b_undo = self._btn("edit-undo-symbolic", "Undo (Ctrl+Z)", self.undo)
         self.b_redo = self._btn("edit-redo-symbolic", "Redo (Ctrl+Shift+Z)", self.redo)
@@ -1189,6 +1513,13 @@ class PaintWindow(Gtk.Window):
         self.layout_mode = "wide"
 
         right = []
+        self.b_ocr = self._btn("scan", "Copy Text from Image (C)",
+                               lambda: self.toggle_mode("ocr", self.b_ocr), svg=True, toggle=True)
+        self.b_ruler = self._btn("ruler", "Ruler (M): hover for gaps, drag to measure",
+                                 lambda: self.toggle_mode("ruler", self.b_ruler), svg=True, toggle=True)
+        self.b_snap = self._btn("magnet", "Smart Guides (S): objects snap to each other, hold Ctrl to move freely",
+                                self.toggle_snap, svg=True, toggle=True)
+        right += [self.b_ocr, self.b_ruler, self.b_snap, self._sep()]
         self.b_image = self._menubutton(svg_image("image"), "Image: crop, resize, rotate", self._build_image_popover())
         right.append(self.b_image)
         right.append(self._sep())
@@ -1437,8 +1768,93 @@ class PaintWindow(Gtk.Window):
         cr.move_to(22, (a.height - log.height) / 2)
         PangoCairo.show_layout(cr, lay)
 
+    # ---------------------------------------------------------- modes
+    def toggle_snap(self):
+        self.snap = self.b_snap.get_active()
+
+    def toggle_mode(self, mode, button):
+        if button.get_active():
+            self.set_mode(mode)
+        elif self.mode == mode:
+            self.set_mode(None)
+
+    def set_mode(self, mode):
+        if mode == self.mode:
+            return
+        region = self.canvas.marquee
+        self.mode, self.words = mode, None
+        self._ocr_job += 1                       # results of an older run are ignored
+        self.canvas.measure = self.canvas.ocr_range = self.canvas.op = None
+        self.canvas._cur = None
+        self.b_ocr.set_active(mode == "ocr")
+        self.b_ruler.set_active(mode == "ruler")
+        if mode:
+            self.select(None)
+            self.canvas.marquee = None
+        if mode == "ocr":
+            self._start_ocr(region)
+        self.canvas.queue_draw()
+
+    def _start_ocr(self, region):
+        job = self._ocr_job
+        x, y, w, h = region or (0, 0, self.doc.w, self.doc.h)
+        image = to_pil(self.doc.flatten((x, y, w, h)))
+
+        def work():
+            try:
+                result = ocr.recognize(image, x, y)
+            except Exception as e:  # noqa: BLE001
+                result = e
+            GLib.idle_add(done, result)
+
+        def done(result):
+            if job != self._ocr_job:
+                return False
+            if isinstance(result, Exception):
+                self.set_mode(None)
+                if isinstance(result, ocr.Unavailable):
+                    self._ocr_help()
+                else:
+                    self.notify(f"Couldn't read text: {result}")
+            elif not result:
+                self.set_mode(None)
+                self.notify("No text found")
+            else:
+                self.words = result
+                self.canvas.queue_draw()
+            return False
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ocr_help(self):
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                text="Text recognition needs tesseract")
+        dlg.format_secondary_text(f"Install it in a terminal, then try again:\n\n{ocr.INSTALL}")
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.add_button("Copy Command", Gtk.ResponseType.ACCEPT)
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            self._copy_text(ocr.INSTALL)
+        dlg.destroy()
+
+    def _copy_text(self, text):
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        cb.set_text(text, -1)
+        cb.store()
+
+    def copy_words(self, words):
+        if words:
+            text = ocr.text_of(words)
+            self._copy_text(text)
+            self.notify("Copied: " + " ".join(text.split()))
+
+    def copy_all_words(self):
+        if self.words:
+            self.canvas.ocr_range = (0, len(self.words) - 1)
+            self.copy_words(self.words)
+            self.canvas.queue_draw()
+
     # ---------------------------------------------------------- состояние
     def set_tool(self, name, from_button=False):
+        self.set_mode(None)
         if name != "picker":
             self.prev_tool = name
         self.tool = name
@@ -1887,6 +2303,7 @@ class PaintWindow(Gtk.Window):
             self.b_fill.set_active(v)
 
     def commit(self):
+        self.set_mode(None)
         self.doc.push()
         self.canvas.queue_draw()
         self.update_title()
@@ -1935,7 +2352,19 @@ class PaintWindow(Gtk.Window):
         doc.push()
         doc.saved_pos = 0 if path else -1   # из буфера/скриншота — ещё не сохранено
         doc.path = path
+        self._adopt(doc)
+
+    def load_project(self, data, path):
+        doc = Doc(1, 1)
+        doc.raster, doc.objects, doc.bg = data
+        doc.history, doc.hpos = [], -1
+        doc.push()
+        doc.path = path
+        self._adopt(doc)
+
+    def _adopt(self, doc):
         doc.blank = False
+        self.set_mode(None)
         self.doc = doc
         self.selected = None
         self.canvas.marquee = None
@@ -1944,12 +2373,25 @@ class PaintWindow(Gtk.Window):
         self.update_actions()
 
     def open_path(self, path):
+        path = os.path.abspath(path)
         try:
+            if project.is_project(path):
+                self.load_project(project.read(path, OBJ_CLASSES), path)
+                return True
+            try:
+                kept = project.recall(path, OBJ_CLASSES)
+            except Exception as e:  # noqa: BLE001
+                print(f"paint: ignoring the saved copy of {path}: {e}", file=sys.stderr)
+                kept = None
+            if kept:
+                self.load_project(kept, path)
+                self.notify("Objects are editable again")
+                return True
             s = load_surface(path)
         except Exception as e:  # noqa: BLE001
             self.notify(f"Can't open {os.path.basename(path)}: {e}")
             return False
-        self.load_surface(s, os.path.abspath(path))
+        self.load_surface(s, path)
         return True
 
     def open_in_window(self, path):
@@ -2003,7 +2445,21 @@ class PaintWindow(Gtk.Window):
                 cx, cy = self.canvas.to_img(*[v / 2 for v in self.canvas.size()])
                 self.insert_picture(s, (cx + i * 30, cy + i * 30))
 
+    def write_project(self, path):
+        d = self.doc
+        try:
+            project.write(path, d.raster, d.objects, d.bg, d.flatten())
+        except OSError as e:
+            self.notify(f"Couldn't save: {e}")
+            return False
+        d.path, d.saved_pos = path, d.hpos
+        self.update_title()
+        self.notify(f"Saved {os.path.basename(path)}")
+        return True
+
     def write_file(self, path):
+        if project.is_project(path):
+            return self.write_project(path)
         ext = os.path.splitext(path)[1][1:].lower()
         fmt = SAVE_FORMATS.get(ext)
         if not fmt:
@@ -2029,6 +2485,14 @@ class PaintWindow(Gtk.Window):
         except Exception as e:  # noqa: BLE001
             self.notify(f"Couldn't save: {e}")
             return False
+        if self.doc.objects:
+            try:
+                project.remember(path, self.doc.raster, self.doc.objects, self.doc.bg, flat)
+            except OSError as e:                 # the image itself is already saved
+                print(f"paint: couldn't keep the editable copy: {e}", file=sys.stderr)
+        if self.doc.path and project.is_project(self.doc.path):
+            self.notify(f"Exported {os.path.basename(path)}")
+            return True                          # keep working on the project
         self.doc.path = path
         self.doc.saved_pos = self.doc.hpos
         self.update_title()
@@ -2037,9 +2501,25 @@ class PaintWindow(Gtk.Window):
 
     def save(self):
         p = self.doc.path
-        if p and os.path.splitext(p)[1][1:].lower() in SAVE_FORMATS:
+        if p and (project.is_project(p) or os.path.splitext(p)[1][1:].lower() in SAVE_FORMATS):
             return self.write_file(p)
         return self.save_as()
+
+    def save_project_as(self):
+        dlg = Gtk.FileChooserNative.new("Save Project", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+        dlg.set_do_overwrite_confirmation(True)
+        p = self.doc.path or os.path.join(HOME, "Pictures", "Untitled")
+        dlg.set_current_folder(os.path.dirname(p))
+        dlg.set_current_name(os.path.splitext(os.path.basename(p))[0] + "." + project.EXT)
+        flt = Gtk.FileFilter()
+        flt.set_name("Paint Project  (*.paint)")
+        flt.add_pattern("*.paint")
+        dlg.add_filter(flt)
+        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.ACCEPT else None
+        dlg.destroy()
+        if not path:
+            return False
+        return self.write_project(path if project.is_project(path) else path + "." + project.EXT)
 
     def save_as(self):
         dlg = Gtk.FileChooserNative.new("Save Image", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
@@ -2212,11 +2692,10 @@ class PaintWindow(Gtk.Window):
             try:
                 if u.startswith("file://"):
                     p = Gio.File.new_for_uri(u).get_path()
-                    s = load_surface(p)
                     if self.doc.pristine:
-                        self.load_surface(s, p)
+                        self.open_path(p)
                     else:
-                        self.insert_picture(s, at)
+                        self.insert_picture(load_surface(p), at)
                 elif u.startswith(("http://", "https://")):
                     req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
                     raw = urllib.request.urlopen(req, timeout=10).read()
@@ -2274,6 +2753,7 @@ class PaintWindow(Gtk.Window):
             self._after_history()
 
     def _after_history(self):
+        self.set_mode(None)
         if self.canvas.fit_mode:
             self.canvas.fit()
         self.canvas.clamp()
@@ -2598,10 +3078,16 @@ class PaintWindow(Gtk.Window):
         shift = bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
         alt = bool(ev.state & Gdk.ModifierType.MOD1_MASK)
         kl = k.lower()
+        if self.mode == "ocr" and ctrl and kl in ("a", "c"):
+            if kl == "a":
+                self.copy_all_words()
+            else:
+                self.copy_words(self.canvas.ocr_selection())
+            return True
         if ctrl:
             acts = {
                 "z": self.redo if shift else self.undo, "y": self.redo,
-                "s": self.save_as if shift else self.save, "o": self.open_dialog,
+                "s": self.save_project_as if alt else self.save_as if shift else self.save, "o": self.open_dialog,
                 "n": lambda: self.b_new.set_active(True),
                 "c": self.copy, "x": self.crop if shift else self.cut, "i": self.import_dialog,
                 "v": self.new_from_clipboard if alt else self.paste,
@@ -2623,6 +3109,13 @@ class PaintWindow(Gtk.Window):
             return True
         if k in ("Delete", "BackSpace", "KP_Delete"):
             self.delete_selected(); return True
+        if k == "Escape" and self.mode:
+            self.set_mode(None)
+            return True
+        if kl in ("c", "m", "s") and not shift and not self.canvas.op:
+            b = {"c": self.b_ocr, "m": self.b_ruler, "s": self.b_snap}[kl]
+            b.set_active(not b.get_active())
+            return True
         if k == "Escape":
             if self.canvas.op:
                 return True
@@ -2696,6 +3189,9 @@ class PaintWindow(Gtk.Window):
 
 
 def main():
+    if sys.argv[1:2] == ["--thumbnail"]:         # called by file managers
+        project.write_thumbnail(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+        return
     style = Gtk.CssProvider()
     style.load_from_data(CSS)
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style,
